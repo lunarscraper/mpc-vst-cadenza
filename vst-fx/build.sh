@@ -17,11 +17,10 @@ else
     gcc -O2 -I/mv/tools/vendor/force-shadow/tools -o build/shadow_art /mv/tools/shadow_art.c -lm
 fi
 if python3 -c "import PIL" 2>/dev/null; then
-  python3 "$MPC_VST/tools/gen_vst.py" vst.json
-  python3 ../vst/captions.py ../vst/layout.conf "build/skin/lunarscraper - VST - Cadenza FX/Plugin Skins" ../vst/fonts/TitilliumWeb-SemiBold.ttf   # all labels at the knob names' size (Titillium Web)
+  python3 "$MPC_VST/tools/gen_vst.py" vst.json   # + ../vst/force_look.py (vst.json "skin_post"): the Force-Look
 else
   docker run --rm -u "$U" -v "$PWD/..":/w -v "$MPC_VST":/mv:ro -w /w/vst-fx python:3.11-slim sh -c \
-    "pip install -q --no-warn-script-location --target /tmp/p pillow >/dev/null 2>&1; PYTHONPATH=/tmp/p python3 /mv/tools/gen_vst.py vst.json && PYTHONPATH=/tmp/p python3 ../vst/captions.py ../vst/layout.conf \"build/skin/lunarscraper - VST - Cadenza FX/Plugin Skins\" ../vst/fonts/TitilliumWeb-SemiBold.ttf"
+    "pip install -q --no-warn-script-location --target /tmp/p pillow >/dev/null 2>&1; PYTHONPATH=/tmp/p python3 /mv/tools/gen_vst.py vst.json"
 fi
 grep -q "PLUG_EFFECT" build/params.h || { echo "params.h has no PLUG_EFFECT: this would build the instrument"; exit 1; }
 cp "$MPC_VST/wrapper/popup.h" build/

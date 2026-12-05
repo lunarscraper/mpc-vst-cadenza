@@ -19,6 +19,32 @@ MIDI-Kanal.
 Aufbau, Build und Installation wie bei [mpc-vst-drumgen](https://github.com/lunarscraper/mpc-vst-drumgen)
 (handgeschriebene VST2-Hülle, eigener ALSA-MIDI-Port, Steuerung per CC, Insert-Effekt-Variante).
 
+## TO CLIP (1.1.0): in die Clips schreiben
+
+Schreibt die Spuren als Noten in die Clips der Force (Clip Matrix), so wie sie ab Takt 1 spielen: Swing, Gate,
+Oktave, Variation und PAD-Akkorde inklusive, CC74/CC65 nicht. Voraussetzung: **mpc-clip-bridge** (lunarscraper-Fork
+1.3.1 mit Force-Profil) ist auf der Force installiert.
+
+1. Auf der Force den Clip wählen, in den geschrieben werden soll (die Szene und die erste Spur).
+2. Auf PRESETS **CLIP LEN** (FORM = die Länge des Patterns, 16 oder 4 Takte, oder 1, 2, 4, 8, 16 Takte) und
+   **CLIP PART** einstellen:
+   - **ALLE**: jede eingeschaltete Spur in eine eigene Force-Spur – die gewählte und die rechts daneben, gleiche
+     Szene, in der Reihenfolge 1 GROOVE … 7 LEAD (ausgeschaltete werden übersprungen). Am besten die sieben
+     Synth-Spuren in dieser Reihenfolge nebeneinander anlegen.
+   - **1 GROOVE … 7 LEAD**: nur diese Spur in den gewählten Clip.
+3. **TO CLIP** drücken (oben auf MAIN, auf PRESETS oder CC 117 auf dem Control Ch). **CLIP** zeigt das Ergebnis.
+
+Die Noten der Clips werden ersetzt (ein Undo-Schritt pro Spur auf der Force, dazu einer für die Länge). Bei ALLE
+prüft das Plugin vorher alle Zielspuren; fehlt eine oder ist es eine Audiospur, wird nichts geschrieben.
+
+## Force-Look (1.1.0)
+
+Neues Skin im Stil von mpc-vst-rattler 1.1, in Goa-Magenta auf Pflaume: große Schrift, große Tasten und
+Segmente, Bogen-Regler, eigene Seite pro Tab mit dunklen Feldern. GENERATE, VARIATE und TO CLIP oben auf MAIN; auf
+LANES die Regler kompakt (Bild links, Wert rechts) mit Spaltenköpfen. `vst/gen_layout.py` schreibt `layout.conf`,
+`vst/force_look.py` (vst.json `skin_post`) malt das Skin nach dem Generator neu. Nach dem Installieren die Force
+einmal neu starten: MPC lädt ein geändertes Skin erst nach einem Neustart.
+
 ## Zwei Varianten
 
 | | Ordner | Datei | Typ | Workflow | ALSA-MIDI-Port |
@@ -124,7 +150,7 @@ CC-Nummer = 10 × Spur + Funktion, also z. B. Spur 5 Variation = CC 53:
 
 Global: CC 100 Key, 101 Scale, 102 Style, 103 Bass Feel, 104 Seed, 105 Prog, 106 Generate,
 107 Variate, 108 Form, 109 Swing, 110 Gate, 111 Pad, 112 CC Out, 113 Tempo Ref, 114 Preset,
-115 Load, 116 Save. Der Wertebereich 0–127 wird auf den Parameter verteilt; Schalter schalten ab 64
+115 Load, 116 Save, 117 TO CLIP, 118 CLIP LEN. Der Wertebereich 0–127 wird auf den Parameter verteilt; Schalter schalten ab 64
 ein, Tasten lösen ab 64 aus. Mit einem Faderfox EC4: Key, Scale, Form und die Variationen auf
 Drehregler, Generate/Variate auf Taster.
 
@@ -152,9 +178,11 @@ GitHub Actions → „VST release (draft)“ bzw. „VST release FX (draft)“ �
 `vst-fx/build.sh` (Docker, armhf), Offline-Test `vst/test.sh` / `vst-fx/test.sh` (x86, ASan/UBSan:
 gespielte Noten = Engine, Swing, Form, Spuren, Kanal, Oktave, Variation, Goa, Pad-Akkorde, CC74,
 CC-Steuerung, Tempo, Chunk, Presets, alle Tonarten/Skalen/Stile ohne hängende Noten).
-Parameterliste und Skin-Layout erzeugt `vst/gen_layout.py`; `vst/captions.py` zeichnet nach dem
-Skin-Bau alle Beschriftungen in Titillium Web in der Größe der Knob-Namen. Die Reihenfolge der
-Parameter ist der VST-Index und darf sich nie ändern (nur hinten anhängen).
+Parameterliste und Skin-Layout erzeugt `vst/gen_layout.py`; `vst/force_look.py` malt das Skin im
+Force-Look neu. Die Reihenfolge der Parameter ist der VST-Index und darf sich nie ändern (nur hinten
+anhängen; die TO-CLIP-Parameter von 1.1.0 stehen am Ende). `vst/clipbridge.h` ist der Client für
+mpc-clip-bridge (dieselbe Datei in allen lunarscraper-Sequencern), `vst/fake_bridge.h` die Attrappe
+für den Host-Test.
 
 Paritätstest gegen das Original: `ref/parity.sh [Anzahl]` (braucht Go ≥ 1.22 und g++).
 
@@ -165,7 +193,7 @@ Statuszeile mit Pulsen, Noten, empfangenen CCs).
 
 - mpc-vst-cadenza: MIT (`LICENSE`).
 - Cadenza (Engine-Vorbild, `ref/go/`): © 2026 Andrea Cavallo, MIT (`LICENSE-cadenza`).
-- Schrift Titillium Web (`vst/fonts/`): SIL Open Font License 1.1 (`vst/fonts/OFL.txt`).
+- Schrift DejaVu Sans Bold (`vst/fonts/`): freie Lizenz (`vst/fonts/DejaVu-LICENSE.txt`).
 
 ## Hinweis
 

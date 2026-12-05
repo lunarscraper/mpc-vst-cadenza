@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include <dlfcn.h>
+#include "fake_bridge.h"   /* TO CLIP against a fake mpc-clip-bridge */
 #include <thread>
 #include <unistd.h>
 
@@ -127,6 +128,7 @@ static std::vector<Ev> ons(const std::vector<Ev> &ev, int ch) {
 }
 
 int main(int argc, char **argv) {
+    setenv("MPC_EXT_SOCK", "/tmp/cadenza_fake_bridge.sock", 1);
     setenv("CADENZA_TRACE", "1", 1);
     if (!std::getenv("CADENZA_BANK")) { unlink("/tmp/cadenza_test_bank.txt"); setenv("CADENZA_BANK", "/tmp/cadenza_test_bank.txt", 1); }
     void *h = dlopen(argc > 1 ? argv[1] : "./build/x86/cadenza-x86.so", RTLD_NOW);
@@ -403,6 +405,61 @@ int main(int argc, char **argv) {
                     if (n < 20 || hanging(ev)) { bad++; std::printf("  %s %s %s: %d notes, %d hanging\n", disp(a, key).c_str(), disp(a, scale).c_str(), disp(a, style).c_str(), n, hanging(ev)); }
                 }
         CHECK(bad == 0, "%d of 72 key/scale/style combinations failed", bad);
+    }
+    {   /* TO CLIP (1.1.0): the lanes into the selected clip(s) through a fake mpc-clip-bridge */
+        FakeBridge fb;
+        fb.start(std::getenv("MPC_EXT_SOCK"));
+        const int tc = find(a, "To Clip"), cl = find(a, "Clip Len"), cp = find(a, "Clip Part"), cs = find(a, "Clip");
+        CHECK(tc >= 0 && cl >= 0 && cp >= 0 && cs >= 0, "clip params present");
+        auto wait = [&]() {
+            std::string st;
+            for (int i = 0; i < 300; i++) {
+                idle(a);
+                st = disp(a, cs);
+                if (st.compare(0, 5, "CLIP:") == 0 && st.find("sending") == std::string::npos && st.find("bereit") == std::string::npos) break;
+                usleep(10000);
+            }
+            return st;
+        };
+        set_opt(a, key, 9, 12); set_opt(a, scale, 0, 8); set_opt(a, style, 1, 3);
+        std::vector<Ev> live = play(a, blocks_for(16, 128));   /* 4 bars from bar 1 */
+        set_opt(a, cl, 3, 6);   /* 4 BARS */
+        set_opt(a, cp, 0, 8);   /* ALLE */
+        CHECK(disp(a, cl) == "4 BARS" && disp(a, cp) == "ALLE", "clip len / part '%s' '%s'", disp(a, cl).c_str(), disp(a, cp).c_str());
+        a->setParameter(a, tc, 1.0f);
+        std::string st = wait();
+        std::map<int, int> per;
+        for (int c : fb.note_col) per[c]++;
+        int bad = 0, lanes = 0;
+        for (int l = 0; l < 7; l++) {
+            int nl = (int)ons(live, l + 1).size();
+            int nc = per.count(2 + l) ? per[2 + l] : 0;
+            lanes += nc > 0;
+            if (std::abs(nl - nc) > 1) { bad++; std::printf("  lane %d: live %d, clip %d\n", l + 1, nl, nc); }
+        }
+        CHECK(bad == 0 && lanes >= 5 && st.find("Spur 3-9 / Clip 3") != std::string::npos && st.find("4 Takte") != std::string::npos,
+              "ALLE: each lane in its own track = what it plays live ('%s')", st.c_str());
+        int out_of = 0;
+        for (auto &nl : fb.notes) {
+            int nt, vel, pr; long long tk, ln;
+            if (std::sscanf(nl.c_str(), "%d %lld %d %lld %d", &nt, &tk, &vel, &ln, &pr) != 5 || tk < 0 || tk + ln > 15360 || vel < 1 || ln < 1) out_of++;
+        }
+        CHECK(out_of == 0 && fb.count("SET_LEN 2 3 15360") == 1 && fb.count("SET_LEN 8 3 15360") == 1, "ALLE: notes inside 4 bars (%d bad)", out_of);
+        fb.clear();
+        set_opt(a, cp, 2, 8);   /* 2 ROLLING */
+        set_opt(a, cl, 0, 6);   /* FORM */
+        a->setParameter(a, tc, 1.0f);
+        st = wait();
+        bool one = !fb.note_col.empty();
+        for (int c : fb.note_col) one = one && c == 2;
+        CHECK(one && st.find("Spur 3 / Clip 3") != std::string::npos && st.find("16 Takte") != std::string::npos &&
+              fb.count("SET_LEN 2 3 61440") == 1, "one lane, FORM = 16 bars ('%s')", st.c_str());
+        fb.clear();
+        set_opt(a, cch, 16, 17);
+        cc(a, 16, 117, 127);   /* CC 117 on the Control Ch: the worker renders */
+        st = wait();
+        CHECK(fb.count("REPLACE 2 3") == 1, "CC 117 writes the clip ('%s')", st.c_str());
+        fb.finish();
     }
     a->dispatcher(a, 1, 0, 0, nullptr, 0);
     b->dispatcher(b, 1, 0, 0, nullptr, 0);

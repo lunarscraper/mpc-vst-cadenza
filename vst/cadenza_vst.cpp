@@ -31,7 +31,12 @@
  *   CC 10*L + k, lane L = 1..7: k = 0 on, 1 channel, 2 octave, 3 variation, 4 dice (>= 64)
  *   CC 100 key, 101 scale, 102 style, 103 bass feel, 104 seed, 105 progression, 106 generate,
  *   107 variate, 108 form, 109 swing, 110 gate, 111 pad, 112 cc out, 113 tempo ref, 114 preset,
- *   115 load, 116 save
+ *   115 load, 116 save, 117 TO CLIP, 118 CLIP LEN
+ *
+ * TO CLIP (1.1.0): writes the lanes' schedules (as they play, from bar 1: swing, gate, octave, PAD chords) as notes into
+ * the clip selected on the Force through mpc-clip-bridge (clipbridge.h, its own worker thread). CLIP PART: ALLE = every
+ * lane that is on into its own track (the selected track and the ones right of it, same scene, lane order), or one
+ * lane into the selected clip. CLIP LEN: FORM (the pattern's loop, 16 or 4 bars) or 1..16 bars. CCs are not written.
  *
  * TWO VARIANTS from this file (params.h decides, ../vst-fx/vst.json "effect": true):
  *   Cadenza     instrument (0 in / 2 out, silence) - uses one of the 8 plugin instrument slots
@@ -61,6 +66,7 @@
 #include "params.h"
 #include "popup.h"    /* mpc-vst-plugins wrapper/popup.h, copied into build/ by build.sh */
 #include "cadenza_engine.h"
+#include "clipbridge.h"   /* TO CLIP: mpc-clip-bridge client (own worker thread, no I/O on host threads) */
 
 /* ---- VST2 ABI (hand-written; no Steinberg SDK) ---------------------------- */
 struct AEffect;
@@ -164,7 +170,7 @@ static int param_index(const char *key) {
     return -1;
 }
 static int P_KEY, P_SCALE, P_STYLE, P_SEED, P_PROG, P_GEN, P_VAR, P_FORM, P_FEEL, P_TEMPO, P_SWING, P_GATE, P_PAD,
-    P_CCOUT, P_PRESET, P_LOAD, P_SAVE, P_CCCH, P_STATUS, P_CHORDS;
+    P_CCOUT, P_PRESET, P_LOAD, P_SAVE, P_CCCH, P_STATUS, P_CHORDS, P_TOCLIP, P_CLIPBARS, P_CLIPPART, P_CLIPST;
 static int P_ON[NL], P_CH[NL], P_OCT[NL], P_LVAR[NL], P_DICE[NL], P_PAT[NL];
 static std::once_flag g_idx_once;
 static void init_indices() {
@@ -175,6 +181,8 @@ static void init_indices() {
     P_PAD = param_index("pad_mode"); P_CCOUT = param_index("cc_out"); P_PRESET = param_index("preset");
     P_LOAD = param_index("preset_load"); P_SAVE = param_index("preset_save"); P_CCCH = param_index("cc_ch");
     P_STATUS = param_index("status"); P_CHORDS = param_index("chords");
+    P_TOCLIP = param_index("to_clip"); P_CLIPBARS = param_index("clip_bars"); P_CLIPPART = param_index("clip_part");
+    P_CLIPST = param_index("clip_status");
     char k[24];
     for (int l = 0; l < NL; l++) {
 #define IDX(arr, suffix) std::snprintf(k, sizeof k, "l%d_" suffix, l + 1); arr[l] = param_index(k);
@@ -183,14 +191,14 @@ static void init_indices() {
     }
 }
 static bool is_readout(int i) {
-    if (i == P_STATUS || i == P_CHORDS) return true;
+    if (i == P_STATUS || i == P_CHORDS || i == P_CLIPST) return true;
     for (int l = 0; l < NL; l++) if (i == P_PAT[l]) return true;
     return false;
 }
 static bool is_value_param(int i) { return !PARAMS[i].momentary && !popup_is(i) && !is_readout(i); }
 /* parameters that change what is generated (everything else applies at playback) */
 static bool shapes_pattern(int i) {
-    if (!is_value_param(i) || i == P_PRESET || i == P_CCCH) return false;
+    if (!is_value_param(i) || i == P_PRESET || i == P_CCCH || i == P_CLIPBARS || i == P_CLIPPART) return false;
     for (int l = 0; l < NL; l++) if (i == P_ON[l] || i == P_CH[l]) return false;
     return true;
 }
@@ -390,12 +398,15 @@ struct Plugin {
     std::atomic<int> bpm_hint{128};          /* last host tempo (or the project's), rounded */
     std::atomic<int> gen_bpm{128};           /* the tempo the current pattern was made with */
     bool lane_was_on[NL];
+    std::unique_ptr<ClipBridge> clip;        /* TO CLIP */
+    unsigned clip_rev = 0;
     std::atomic<std::thread::id> audio_tid{std::thread::id()};
     /* generation */
     std::mutex gen_mx;                      /* serialises snapshot -> build -> install */
     std::mutex wmx;
     std::condition_variable wcv;
     bool wdirty = false, wquit = false;
+    bool wclip = false;                     /* TO CLIP asked from the audio thread (CC 117): the worker runs it */
     std::thread worker;
 #ifndef NO_ALSA
     snd_seq_t *seq = nullptr;
@@ -528,15 +539,20 @@ static void regenerate(Plugin *w) {
     LOG("[cadenza_vst] generated %s %s seed %d @ %d bpm in %.2f ms: %s\n", cz::ROOTS[s.key % 12],
         PARAMS[P_SCALE].opts[std::max(0, std::min(PARAMS[P_SCALE].nopts - 1, s.scale))], s.seed, s.bpm, t1 - t0, w->gen->chords.c_str());
 }
+static void to_clip(Plugin *w);
 static void worker_main(Plugin *w) {
     for (;;) {
+        bool dirty = false, clip = false;
         {
             std::unique_lock<std::mutex> lk(w->wmx);
-            w->wcv.wait(lk, [w] { return w->wdirty || w->wquit; });
+            w->wcv.wait(lk, [w] { return w->wdirty || w->wclip || w->wquit; });
             if (w->wquit) return;
-            w->wdirty = false;
+            dirty = w->wdirty;
+            clip = w->wclip;
+            w->wdirty = w->wclip = false;
         }
-        regenerate(w);
+        if (dirty) regenerate(w);
+        if (clip) to_clip(w);
     }
 }
 static void request_async(Plugin *w) {
@@ -555,7 +571,7 @@ static std::string state_string(Plugin *w, bool with_globals) {
     char buf[96];
     for (int i = 0; i < NPARAMS; i++) {
         if (!is_value_param(i)) continue;
-        if (!with_globals && (i == P_CCCH || i == P_PRESET)) continue;
+        if (!with_globals && (i == P_CCCH || i == P_PRESET || i == P_CLIPBARS || i == P_CLIPPART)) continue;
         std::snprintf(buf, sizeof buf, "%s=%d;", PARAMS[i].key, ival(w, i));
         s += buf;
     }
@@ -574,7 +590,7 @@ static void apply_state(Plugin *w, const char *str, bool with_globals) {
         if (!std::strcmp(tok, "bpm")) { int b = std::atoi(v); if (b >= 40 && b <= 300) w->bpm_hint.store(b); continue; }
         int i = param_index(tok);
         if (i < 0 || !is_value_param(i)) continue;
-        if (!with_globals && (i == P_CCCH || i == P_PRESET)) continue;
+        if (!with_globals && (i == P_CCCH || i == P_PRESET || i == P_CLIPBARS || i == P_CLIPPART)) continue;
         setv(w, i, std::atoi(v));
     }
 }
@@ -603,6 +619,66 @@ static void preset_save(Plugin *w) {
     LOG("[cadenza_vst] preset %d saved\n", slot + 1);
 }
 
+/* ---- TO CLIP ----------------------------------------------------------------------------------------------
+ * The lane's looped schedule as clip notes over `bars`: pulse p of the clip plays sched position p % len, as
+ * run_pulse does from bar 1 (96 PPQ, 10 ticks per pulse at 960 PPQ). A note-off ends the note when its last
+ * note-on ends (run_pulse's held count); a pitch struck again while it sounds starts a new note there (run_pulse
+ * sends that note-on too); a note still sounding at the clip's end is cut there. */
+static void render_lane_clip(const Gen &g, int l, int bars, std::vector<ClipNote> *out) {
+    const std::vector<SEv> &ev = g.sched[l];
+    const long long total = (long long)bars * PPB, tl = total * 10;
+    int held[128] = {0};
+    long long on_at[128];
+    int on_vel[128] = {0};
+    for (long long &x : on_at) x = -1;
+    for (long long p = 0; p < total; p++) {
+        const int pos = (int)(p % g.len);
+        SEv key = {pos, 0, 0, 0};
+        auto it = std::lower_bound(ev.begin(), ev.end(), key, [](const SEv &a, const SEv &b) { return a.pulse < b.pulse; });
+        for (; it != ev.end() && it->pulse == pos; ++it) {
+            const int n = it->d1 & 127;
+            if (it->kind == 1) {
+                if (held[n] && --held[n] == 0 && on_at[n] >= 0) {
+                    out->push_back({n, on_at[n], on_vel[n], std::max(1LL, p * 10 - on_at[n])});
+                    on_at[n] = -1;
+                }
+            } else if (it->kind == 2) {
+                if (held[n] && on_at[n] >= 0 && p * 10 > on_at[n])   /* struck again while sounding: a new note from here */
+                    out->push_back({n, on_at[n], on_vel[n], p * 10 - on_at[n]});
+                on_at[n] = p * 10;
+                on_vel[n] = std::max(1, std::min(127, (int)it->d2));
+                if (held[n] < 255) held[n]++;
+            }
+        }
+    }
+    for (int n = 0; n < 128; n++)
+        if (on_at[n] >= 0) out->push_back({n, on_at[n], on_vel[n], std::max(1LL, tl - on_at[n])});
+}
+static const int CLIP_BARS_OPT[6] = {0, 1, 2, 4, 8, 16};   /* 0 = FORM */
+static void to_clip(Plugin *w) {
+    if (!w->clip) return;
+    std::vector<ClipBridge::Part> parts;
+    int bars = 0;
+    {
+        std::lock_guard<std::mutex> lk(w->mx);
+        if (!w->gen) { w->clip->set_status("CLIP: noch kein Pattern"); return; }
+        const Gen &g = *w->gen;
+        bars = CLIP_BARS_OPT[std::max(0, std::min(5, ival(w, P_CLIPBARS)))];
+        if (bars == 0) bars = g.bars;
+        const int pick = ival(w, P_CLIPPART);   /* 0 ALLE, 1..7 one lane */
+        for (int l = 0; l < NL; l++) {
+            if (pick == 0 ? ival(w, P_ON[l]) == 0 : l != pick - 1) continue;
+            ClipBridge::Part pt;
+            pt.col_off = pick == 0 ? (int)parts.size() : 0;
+            render_lane_clip(g, l, bars, &pt.notes);
+            parts.push_back(pt);
+        }
+    }
+    if (parts.empty()) { w->clip->set_status("CLIP: keine Spur an"); return; }
+    LOG("[cadenza_vst] TO CLIP: %zu part(s), %d bars\n", parts.size(), bars);
+    if (!w->clip->send_parts(parts, (long long)bars * 3840)) w->clip->set_status("CLIP: laeuft noch ...");
+}
+
 /* ---- parameter changes with side effects ------------------------------------------ */
 /* returns true if the pattern has to be generated again */
 static bool trigger(Plugin *w, int i) {
@@ -613,6 +689,15 @@ static bool trigger(Plugin *w, int i) {
     }
     if (i == P_VAR) { for (int l = 0; l < NL; l++) setv(w, P_LVAR[l], 1 + (int)(xr(w) % 99)); return true; }
     if (i == P_LOAD) return preset_load(w);
+    if (i == P_TOCLIP) {   /* the audio thread (CC 117) holds w->mx: the worker renders and sends */
+        if (std::this_thread::get_id() == w->audio_tid.load()) {
+            { std::lock_guard<std::mutex> lk(w->wmx); w->wclip = true; }
+            w->wcv.notify_one();
+        } else {
+            to_clip(w);
+        }
+        return false;
+    }
     if (i == P_SAVE) { preset_save(w); return false; }
     for (int l = 0; l < NL; l++)
         if (i == P_DICE[l]) {
@@ -631,6 +716,8 @@ static int cc_param(int cc) {
     const int GLOB[17] = {P_KEY, P_SCALE, P_STYLE, P_FEEL, P_SEED, P_PROG, P_GEN, P_VAR, P_FORM, P_SWING, P_GATE,
                           P_PAD, P_CCOUT, P_TEMPO, P_PRESET, P_LOAD, P_SAVE};
     if (cc >= 100 && cc <= 116) return GLOB[cc - 100];
+    if (cc == 117) return P_TOCLIP;
+    if (cc == 118) return P_CLIPBARS;
     return -1;
 }
 static void apply_cc(Plugin *w, int ch, int cc, int val) {
@@ -740,6 +827,7 @@ static void processReplacing(AEffect *e, float **in, float **out, int32_t n) {
     }
     for (int i = 0; i < NPARAMS; i++)
         if (w->release[i]) { w->release[i] = 0; w->master(&w->fx, audioMasterAutomate, i, 0, 0, 0.0f); }
+    if (w->clip && w->clip->revision() != w->clip_rev) { w->clip_rev = w->clip->revision(); update_display = true; }
     if (update_display) w->master(&w->fx, audioMasterUpdateDisplay, 0, 0, 0, 0.0f);
 }
 
@@ -800,6 +888,7 @@ static void param_display(Plugin *w, int i, char *dst) {   /* w->mx held */
         copy_str(dst, buf, 48); return;
     }
     if (i == P_CHORDS) { copy_str(dst, g ? g->chords.c_str() : "-", 48); return; }
+    if (i == P_CLIPST) { copy_str(dst, w->clip ? w->clip->status().c_str() : "-", 48); return; }
     for (int l = 0; l < NL; l++)
         if (i == P_PAT[l]) { copy_str(dst, g && bar < g->bars ? g->txt[l][bar].c_str() : "", 48); return; }
     int ui = norm_to_ui(p, popup_is(i) ? w->open[i] : w->cache[i].load());
@@ -911,6 +1000,7 @@ extern "C" __attribute__((visibility("default"))) AEffect *VSTPluginMain(audioMa
     std::memset(w->held_ch, 0, sizeof w->held_ch);
     for (int l = 0; l < NL; l++) w->lane_was_on[l] = true;
     regenerate(w);
+    w->clip.reset(new ClipBridge());
     w->worker = std::thread(worker_main, w);
     alsa_open(w);
 

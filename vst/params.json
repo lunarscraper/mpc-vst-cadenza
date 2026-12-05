@@ -531,6 +531,47 @@
    "max": 1,
    "display": "string",
    "type": "readout"
+  },
+  {
+   "key": "to_clip",
+   "name": "To Clip",
+   "momentary": true
+  },
+  {
+   "key": "clip_bars",
+   "name": "Clip Len",
+   "options": [
+    "FORM",
+    "1 BAR",
+    "2 BARS",
+    "4 BARS",
+    "8 BARS",
+    "16 BARS"
+   ],
+   "default": "FORM"
+  },
+  {
+   "key": "clip_part",
+   "name": "Clip Part",
+   "options": [
+    "ALLE",
+    "1 GROOVE",
+    "2 ROLLING",
+    "3 SUB",
+    "4 ARP",
+    "5 MELODY",
+    "6 PAD",
+    "7 LEAD"
+   ],
+   "default": "ALLE"
+  },
+  {
+   "key": "clip_status",
+   "name": "Clip",
+   "min": 0,
+   "max": 1,
+   "display": "string",
+   "type": "readout"
   }
  ]
 }
