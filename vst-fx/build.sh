@@ -9,6 +9,8 @@ cd "$(dirname "$0")"
 MPC_VST="$(cd "${MPC_VST:-../../mpc-vst}" && pwd)"
 U="$(id -u):$(id -g)"
 mkdir -p build
+# layout.conf's font_label=fonts/DejaVuSans-Bold.ttf is read relative to this folder: a copy of ../vst/fonts
+rm -rf fonts && cp -r ../vst/fonts fonts
 
 if command -v gcc >/dev/null; then
   gcc -O2 -I"$MPC_VST/tools/vendor/force-shadow/tools" -o build/shadow_art "$MPC_VST/tools/shadow_art.c" -lm
